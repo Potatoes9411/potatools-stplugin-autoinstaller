@@ -133,13 +133,64 @@ function Install-Plugin {
     Write-Host "Step 2: Install Millennium" -ForegroundColor Magenta
     Write-Host "==========================" -ForegroundColor Magenta
     Write-Host ""
-    Write-Host "Installing Millennium..." -ForegroundColor Magenta
-    Write-Host ""
-    Start-Sleep -Seconds 2
-    irm 'https://steambrew.app/install.ps1' | iex
-    Clear-Host
-    Write-Host "Millennium installation complete." -ForegroundColor Green
-    Start-Sleep -Seconds 2
+
+    # Check if Millennium is already installed
+    $mlInstalled = $false
+    $mlSteamPath = Get-SteamPath
+    if ($mlSteamPath) {
+        $mlIndicators = @(
+            "$mlSteamPath\millennium.dll",
+            "$mlSteamPath\plugins",
+            "$mlSteamPath\ext\data\cache"
+        )
+        foreach ($p in $mlIndicators) { if (Test-Path $p) { $mlInstalled = $true; break } }
+    }
+    if (-not $mlInstalled) {
+        $mlReg = Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall","HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue |
+            Get-ItemProperty -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like "*Millennium*" }
+        if ($mlReg) { $mlInstalled = $true }
+    }
+
+    if ($mlInstalled) {
+        Write-Host "Millennium is already installed — skipping." -ForegroundColor Yellow
+        Start-Sleep -Seconds 2
+    } else {
+        # Verify the install script URL is reachable before attempting
+        Write-Host "Checking Millennium installer URL..." -ForegroundColor Magenta
+        $mlUrl = 'https://steambrew.app/install.ps1'
+        try {
+            $mlCheck = Invoke-WebRequest -Uri $mlUrl -Method Head -UseBasicParsing -ErrorAction Stop
+            if ($mlCheck.StatusCode -ne 200) { throw "HTTP $($mlCheck.StatusCode)" }
+        } catch {
+            Write-Host ""
+            Write-Host "ERROR: Millennium installer URL returned an error ($_)" -ForegroundColor Red
+            Write-Host "Visit https://steambrew.app to install manually, then re-run this script." -ForegroundColor Yellow
+            Pause-Continue; return
+        }
+
+        Write-Host "Installing Millennium..." -ForegroundColor Magenta
+        Write-Host ""
+        Start-Sleep -Seconds 2
+        # Run in a child process so any exit call doesn't kill this script
+        Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"irm '$mlUrl' | iex`"" -Wait
+
+        # Verify installation succeeded by re-checking indicators
+        $mlSuccess = $false
+        if ($mlSteamPath) {
+            foreach ($p in $mlIndicators) { if (Test-Path $p) { $mlSuccess = $true; break } }
+        }
+
+        if ($mlSuccess) {
+            Write-Host "Millennium installation complete." -ForegroundColor Green
+        } else {
+            Write-Host ""
+            Write-Host "WARNING: Millennium installer ran but no Millennium files were detected." -ForegroundColor Red
+            Write-Host "It may have failed silently. Check https://steambrew.app and install manually if needed." -ForegroundColor Yellow
+            Pause-Continue
+        }
+        Start-Sleep -Seconds 2
+    }
     Clear-Host
 
     # ── Step 3: Download plugin archive ─────────────────────────────────────
