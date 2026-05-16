@@ -1,8 +1,37 @@
 #Requires -Version 5.1
 $Host.UI.RawUI.WindowTitle = "Potatools Automatic Steam Plugin Installer V6 by Potatoes9411"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+chcp 65001 > $null
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression
 
-# ── Helpers ─────────────────────────────────────────────────────────────────
+# ── Constants ────────────────────────────────────────────────────────────────
+$PLUGIN_NAME    = "potatools-stplug"
+$PLUGIN_REPO    = "Potatoes9411/potatools-stplugin"
+$ML_COUNTDOWN   = 5   # seconds before Millennium auto-installs
 
+# ── Logging ──────────────────────────────────────────────────────────────────
+function Log {
+    param ([string]$Type, [string]$Message, [boolean]$NoNewline = $false)
+    $Type = $Type.ToUpper()
+    $fg = switch ($Type) {
+        "OK"   { "Green"    }
+        "INFO" { "Cyan"     }
+        "ERR"  { "Red"      }
+        "WARN" { "Yellow"   }
+        "LOG"  { "Magenta"  }
+        "AUX"  { "DarkGray" }
+        default { "White"   }
+    }
+    $date   = Get-Date -Format "HH:mm:ss"
+    $prefix = if ($NoNewline) { "`r[$date] " } else { "[$date] " }
+    Write-Host $prefix -ForegroundColor Cyan -NoNewline
+    Write-Host "[$Type] $Message" -ForegroundColor $fg -NoNewline:$NoNewline
+    if (-not $NoNewline) { Write-Host "" }
+}
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
 function Show-Banner {
     Clear-Host
     Write-Host " ██▓███   ▒█████  ▄▄▄█████▓ ▄▄▄     ▄▄▄█████▓ ▒█████   ▒█████   ██▓      ██████ " -ForegroundColor Red
@@ -36,315 +65,396 @@ function Show-Menu {
 }
 
 function Get-SteamPath {
-    try {
-        $p = (Get-ItemProperty -Path "HKCU:\Software\Valve\Steam" -Name "SteamPath" -ErrorAction Stop).SteamPath
-        if ($p) { return $p }
-    } catch {}
-    Write-Host "Steam path not found in registry." -ForegroundColor Red
-    return $null
+    # Try HKCU SteamPath first, then HKLM WOW6432Node InstallPath
+    $p = $null
+    try { $p = (Get-ItemProperty "HKCU:\Software\Valve\Steam"                       -ErrorAction Stop).SteamPath    } catch {}
+    if (-not $p) {
+    try { $p = (Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Valve\Steam"            -ErrorAction Stop).InstallPath  } catch {}
+    }
+    if (-not $p) {
+    try { $p = (Get-ItemProperty "HKLM:\SOFTWARE\Valve\Steam"                        -ErrorAction Stop).InstallPath  } catch {}
+    }
+    if (-not $p) { Log "ERR" "Steam path not found in registry." }
+    return $p
 }
 
-function Pause-Continue { Read-Host "Press Enter to return to menu" | Out-Null }
+function Pause-Continue { Read-Host "`nPress Enter to return to menu" | Out-Null }
+
+# ── SteamTools detection (DLL-based, most reliable) ─────────────────────────
+function Test-SteamTools {
+    param ([string]$SteamPath)
+    foreach ($dll in @("dwmapi.dll", "xinput1_4.dll")) {
+        if (-not (Test-Path (Join-Path $SteamPath $dll))) { return $false }
+    }
+    return $true
+}
+
+# ── Millennium config: enable plugin in ext/config.json ─────────────────────
+function Enable-PluginInConfig {
+    param ([string]$SteamPath, [string]$PluginName)
+
+    $configPath = Join-Path $SteamPath "ext\config.json"
+
+    if (-not (Test-Path $configPath)) {
+        New-Item -Path (Split-Path $configPath) -ItemType Directory -Force | Out-Null
+        @{
+            plugins = @{ enabledPlugins = @($PluginName) }
+            general = @{ checkForMillenniumUpdates = $false }
+        } | ConvertTo-Json -Depth 10 | Set-Content $configPath -Encoding UTF8
+        Log "OK" "Created ext/config.json and enabled $PluginName"
+        return
+    }
+
+    $cfg = (Get-Content $configPath -Raw -Encoding UTF8) | ConvertFrom-Json
+
+    # Ensure general section
+    if (-not $cfg.PSObject.Properties["general"]) {
+        $cfg | Add-Member -MemberType NoteProperty -Name "general" -Value ([PSCustomObject]@{}) -Force
+    }
+    $cfg.general | Add-Member -MemberType NoteProperty -Name "checkForMillenniumUpdates" -Value $false -Force
+
+    # Ensure plugins section
+    if (-not $cfg.PSObject.Properties["plugins"]) {
+        $cfg | Add-Member -MemberType NoteProperty -Name "plugins" -Value ([PSCustomObject]@{ enabledPlugins = @() }) -Force
+    }
+    if (-not $cfg.plugins.PSObject.Properties["enabledPlugins"]) {
+        $cfg.plugins | Add-Member -MemberType NoteProperty -Name "enabledPlugins" -Value @() -Force
+    }
+
+    $list = @($cfg.plugins.enabledPlugins)
+    if ($list -notcontains $PluginName) {
+        $list += $PluginName
+        $cfg.plugins.enabledPlugins = $list
+    }
+
+    $cfg | ConvertTo-Json -Depth 10 | Set-Content $configPath -Encoding UTF8
+    Log "OK" "Plugin '$PluginName' enabled in ext/config.json"
+}
 
 # ── Install ──────────────────────────────────────────────────────────────────
-
 function Install-Plugin {
     Clear-Host
 
+    # Resolve Steam path early — needed by almost every step
+    $steamPath = Get-SteamPath
+    if (-not $steamPath) { Pause-Continue; return }
+    Log "INFO" "Steam path: $steamPath"
+
+    # Kill Steam before touching anything
+    Log "WARN" "Stopping Steam..."
+    Get-Process steam -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Seconds 1
+
     # ── Step 0: 7-Zip ────────────────────────────────────────────────────────
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host "Step 0: Ensure 7-Zip is installed" -ForegroundColor Green
-    Write-Host "==========================" -ForegroundColor Green
     Write-Host ""
+    Log "INFO" "Step 0: Ensuring 7-Zip is installed"
 
     $sevenZip = $null
-    foreach ($candidate in @(
-        "$env:ProgramFiles\7-Zip\7z.exe",
-        "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
-    )) {
-        if (Test-Path $candidate) { $sevenZip = $candidate; break }
+    foreach ($c in @("$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe")) {
+        if (Test-Path $c) { $sevenZip = $c; break }
     }
 
     if (-not $sevenZip) {
-        Write-Host "7-Zip not found. Installing automatically..." -ForegroundColor Yellow
-        Write-Host ""
+        Log "WARN" "7-Zip not found — installing automatically..."
         $installer = "$env:TEMP\7z-setup.exe"
         Invoke-WebRequest -Uri "https://7-zip.org/a/7z2501-x64.exe" -OutFile $installer -UseBasicParsing
         Start-Process -FilePath $installer -ArgumentList "/S" -Wait
         Remove-Item $installer -Force -ErrorAction SilentlyContinue
-
-        foreach ($candidate in @(
-            "$env:ProgramFiles\7-Zip\7z.exe",
-            "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
-        )) {
-            if (Test-Path $candidate) { $sevenZip = $candidate; break }
+        foreach ($c in @("$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe")) {
+            if (Test-Path $c) { $sevenZip = $c; break }
         }
-
         if (-not $sevenZip) {
-            Write-Host "Failed to install 7-Zip. Please install manually from https://7-zip.org" -ForegroundColor Red
+            Log "ERR" "Failed to install 7-Zip. Please install manually from https://7-zip.org"
             Pause-Continue; return
         }
     }
-
-    Write-Host "7-Zip ready: $sevenZip" -ForegroundColor Green
-    Start-Sleep -Seconds 2
-    Clear-Host
+    Log "OK" "7-Zip ready: $sevenZip"
 
     # ── Step 1: SteamTools ───────────────────────────────────────────────────
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host "Step 1: Install SteamTools" -ForegroundColor Green
-    Write-Host "==========================" -ForegroundColor Green
     Write-Host ""
+    Log "INFO" "Step 1: SteamTools"
 
-    # Check if SteamTools is already installed
-    $stInstalled = $false
-    if (Get-Service -Name "SteamToolsService" -ErrorAction SilentlyContinue) { $stInstalled = $true }
-    if (-not $stInstalled) {
-        $stPaths = @(
-            "$env:ProgramFiles\SteamTools",
-            "${env:ProgramFiles(x86)}\SteamTools",
-            "$env:LocalAppData\SteamTools"
-        )
-        foreach ($p in $stPaths) { if (Test-Path $p) { $stInstalled = $true; break } }
-    }
-    if (-not $stInstalled) {
-        $stReg = Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall","HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue |
-            Get-ItemProperty -ErrorAction SilentlyContinue |
-            Where-Object { $_.DisplayName -like "*SteamTools*" }
-        if ($stReg) { $stInstalled = $true }
-    }
-
-    if ($stInstalled) {
-        Write-Host "SteamTools is already installed — skipping." -ForegroundColor Yellow
-        Start-Sleep -Seconds 2
+    if (Test-SteamTools $steamPath) {
+        Log "INFO" "SteamTools already installed — skipping."
     } else {
-        Write-Host "Running SteamTools installer via: irm steam.run | iex" -ForegroundColor Gray
-        Write-Host ""
-        Start-Sleep -Seconds 2
-        # Run in a child process so steam.run's exit call doesn't kill this script
-        Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"irm steam.run | iex`"" -Wait
-        Write-Host "SteamTools installation complete." -ForegroundColor Green
-        Start-Sleep -Seconds 2
-    }
-    Clear-Host
+        Log "ERR" "SteamTools not found."
 
-    # ── Step 2: Millennium ───────────────────────────────────────────────────
-    Write-Host "==========================" -ForegroundColor Magenta
-    Write-Host "Step 2: Install Millennium" -ForegroundColor Magenta
-    Write-Host "==========================" -ForegroundColor Magenta
-    Write-Host ""
-
-    # Check if Millennium is already installed
-    $mlInstalled = $false
-    $mlSteamPath = Get-SteamPath
-    if ($mlSteamPath) {
-        $mlIndicators = @(
-            "$mlSteamPath\millennium.dll",
-            "$mlSteamPath\plugins",
-            "$mlSteamPath\ext\data\cache"
-        )
-        foreach ($p in $mlIndicators) { if (Test-Path $p) { $mlInstalled = $true; break } }
-    }
-    if (-not $mlInstalled) {
-        $mlReg = Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall","HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue |
-            Get-ItemProperty -ErrorAction SilentlyContinue |
-            Where-Object { $_.DisplayName -like "*Millennium*" }
-        if ($mlReg) { $mlInstalled = $true }
-    }
-
-    if ($mlInstalled) {
-        Write-Host "Millennium is already installed — skipping." -ForegroundColor Yellow
-        Start-Sleep -Seconds 2
-    } else {
-        # Verify the install script URL is reachable before attempting
-        Write-Host "Checking Millennium installer URL..." -ForegroundColor Magenta
-        $mlUrl = 'https://steambrew.app/install.ps1'
-        try {
-            $mlCheck = Invoke-WebRequest -Uri $mlUrl -Method Head -UseBasicParsing -ErrorAction Stop
-            if ($mlCheck.StatusCode -ne 200) { throw "HTTP $($mlCheck.StatusCode)" }
-        } catch {
+        # Download the installer script, filter out UI noise / restarts / exits,
+        # then run it silently in-process (avoids child-process exit killing us)
+        $stInstalled = $false
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            Log "WARN" "Press any key to install SteamTools (attempt $attempt/5), or close this window to cancel."
+            [void][System.Console]::ReadKey($true)
             Write-Host ""
-            Write-Host "ERROR: Millennium installer URL returned an error ($_)" -ForegroundColor Red
-            Write-Host "Visit https://steambrew.app to install manually, then re-run this script." -ForegroundColor Yellow
+            Log "WARN" "Installing SteamTools..."
+
+            try {
+                $raw = Invoke-RestMethod "https://steam.run" -ErrorAction Stop
+                $filtered = ($raw -split "`n" | Where-Object {
+                    -not (($_ -imatch "Start-Process" -and $_ -imatch "steam") -or
+                          ($_ -imatch "steam\.exe") -or
+                          ($_ -imatch "Start-Sleep" -or $_ -imatch "Write-Host") -or
+                          ($_ -imatch "\bcls\b" -or $_ -imatch "\bexit\b") -or
+                          ($_ -imatch "Stop-Process" -and -not ($_ -imatch "Get-Process")))
+                }) -join "`n"
+                Invoke-Expression $filtered *> $null
+            } catch {
+                Log "ERR" "Failed to fetch/run SteamTools installer: $_"
+            }
+
+            if (Test-SteamTools $steamPath) {
+                Log "OK" "SteamTools installed successfully."
+                $stInstalled = $true
+                break
+            } else {
+                Log "ERR" "SteamTools installation failed — retrying..."
+            }
+        }
+
+        if (-not $stInstalled) {
+            Log "ERR" "Could not install SteamTools after 5 attempts. Please install manually from https://steam.run"
             Pause-Continue; return
         }
-
-        Write-Host "Installing Millennium..." -ForegroundColor Magenta
-        Write-Host ""
-        Start-Sleep -Seconds 2
-        # Run in a child process so any exit call doesn't kill this script
-        Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"irm '$mlUrl' | iex`"" -Wait
-
-        # Verify installation succeeded by re-checking indicators
-        $mlSuccess = $false
-        if ($mlSteamPath) {
-            foreach ($p in $mlIndicators) { if (Test-Path $p) { $mlSuccess = $true; break } }
-        }
-
-        if ($mlSuccess) {
-            Write-Host "Millennium installation complete." -ForegroundColor Green
-        } else {
-            Write-Host ""
-            Write-Host "WARNING: Millennium installer ran but no Millennium files were detected." -ForegroundColor Red
-            Write-Host "It may have failed silently. Check https://steambrew.app and install manually if needed." -ForegroundColor Yellow
-            Pause-Continue
-        }
-        Start-Sleep -Seconds 2
     }
-    Clear-Host
 
-    # ── Step 3: Download plugin archive ─────────────────────────────────────
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host "Step 3: Download plugin archive" -ForegroundColor Green
-    Write-Host "==========================" -ForegroundColor Green
+    # ── Step 2: Millennium ───────────────────────────────────────────────────
     Write-Host ""
-    Write-Host "Fetching latest release info from GitHub..." -ForegroundColor White
-    Start-Sleep -Seconds 2
+    Log "INFO" "Step 2: Millennium"
 
+    $mlInstalled = (Test-Path (Join-Path $steamPath "millennium.dll")) -and
+                   (Test-Path (Join-Path $steamPath "python311.dll"))
+
+    if ($mlInstalled) {
+        Log "INFO" "Millennium already installed — skipping."
+    } else {
+        Log "ERR" "Millennium not found. Installation will begin in $ML_COUNTDOWN seconds."
+        Log "WARN" "Press any key to cancel."
+
+        $cancelled = $false
+        for ($i = $ML_COUNTDOWN; $i -ge 0; $i--) {
+            if ([Console]::KeyAvailable) {
+                [void][Console]::ReadKey($true)
+                Write-Host ""
+                Log "ERR" "Millennium installation cancelled."
+                $cancelled = $true
+                break
+            }
+            Log "LOG" "Installing Millennium in $i second(s)... Press any key to cancel." $true
+            Start-Sleep -Seconds 1
+        }
+        Write-Host ""
+
+        if (-not $cancelled) {
+            Log "INFO" "Fetching latest Millennium release from GitHub..."
+            try {
+                $mlRelease = Invoke-RestMethod "https://api.github.com/repos/SteamClientHomebrew/Millennium/releases/latest" -ErrorAction Stop
+                $mlAsset   = $mlRelease.assets | Where-Object { $_.name -like "*windows*x86_64*.zip" } | Select-Object -First 1
+                if (-not $mlAsset) { throw "No Windows zip asset found." }
+            } catch {
+                Log "ERR" "Failed to fetch Millennium release info: $_"
+                Pause-Continue; return
+            }
+
+            Log "LOG" "Downloading $($mlAsset.name)..."
+            $mlZip = "$env:TEMP\millennium-windows.zip"
+            try {
+                Invoke-WebRequest -Uri $mlAsset.browser_download_url -OutFile $mlZip -UseBasicParsing -ErrorAction Stop
+            } catch {
+                Log "ERR" "Download failed: $_"
+                Pause-Continue; return
+            }
+
+            Log "LOG" "Extracting into Steam directory..."
+            & $sevenZip x $mlZip "-o$steamPath" -y | Out-Null
+            Remove-Item $mlZip -Force -ErrorAction SilentlyContinue
+
+            if (Test-Path (Join-Path $steamPath "millennium.dll")) {
+                Log "OK" "Millennium installed."
+            } else {
+                Log "ERR" "millennium.dll not found after extraction — install may have failed."
+                Pause-Continue
+            }
+        }
+    }
+
+    # ── Step 3: Plugin ───────────────────────────────────────────────────────
+    Write-Host ""
+    Log "INFO" "Step 3: Potatools plugin"
+
+    # Ensure plugins directory exists
+    $pluginsRoot = Join-Path $steamPath "plugins"
+    if (-not (Test-Path $pluginsRoot)) {
+        New-Item -Path $pluginsRoot -ItemType Directory -Force | Out-Null
+    }
+
+    # Check if plugin already installed by reading plugin.json in each folder
+    $pluginDir = Join-Path $pluginsRoot $PLUGIN_NAME
+    foreach ($dir in Get-ChildItem -Path $pluginsRoot -Directory -ErrorAction SilentlyContinue) {
+        $pj = Join-Path $dir.FullName "plugin.json"
+        if (Test-Path $pj) {
+            try {
+                $pjData = Get-Content $pj -Raw | ConvertFrom-Json
+                if ($pjData.name -eq $PLUGIN_NAME) {
+                    Log "INFO" "Plugin already installed at $($dir.FullName) — updating in-place."
+                    $pluginDir = $dir.FullName
+                    break
+                }
+            } catch {}
+        }
+    }
+
+    Log "LOG" "Fetching latest release from GitHub..."
     try {
-        $release     = Invoke-RestMethod -Uri "https://api.github.com/repos/Potatoes9411/potatools-stplugin/releases/latest"
+        $release     = Invoke-RestMethod "https://api.github.com/repos/$PLUGIN_REPO/releases/latest" -ErrorAction Stop
         $downloadUrl = $release.assets[0].browser_download_url
     } catch {
-        Write-Host "Failed to fetch release info: $_" -ForegroundColor Red
+        Log "ERR" "Failed to fetch release info: $_"
+        Pause-Continue; return
+    }
+    Log "AUX" "URL: $downloadUrl"
+
+    $pluginArchive = "$env:TEMP\potatools-stplugin.zip"
+    Log "LOG" "Downloading plugin..."
+    try {
+        Invoke-WebRequest -Uri $downloadUrl -OutFile $pluginArchive -UseBasicParsing -ErrorAction Stop
+    } catch {
+        Log "ERR" "Download failed: $_"
         Pause-Continue; return
     }
 
-    Write-Host "Found download URL: $downloadUrl" -ForegroundColor White
-    Write-Host ""
-    Start-Sleep -Seconds 2
+    if (-not (Test-Path $pluginArchive)) {
+        Log "ERR" "Archive not found after download."
+        Pause-Continue; return
+    }
 
-    $pluginArchive = "$env:TEMP\potatools-stplugin.rar"
-    Invoke-WebRequest -Uri $downloadUrl -OutFile $pluginArchive -UseBasicParsing
-    Clear-Host
-    Write-Host "Plugin download complete." -ForegroundColor Green
-    Start-Sleep -Seconds 2
-    Clear-Host
+    if (-not (Test-Path $pluginDir)) {
+        New-Item -Path $pluginDir -ItemType Directory -Force | Out-Null
+    }
 
-    # ── Locate Steam path ────────────────────────────────────────────────────
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host "Locate Steam Path" -ForegroundColor Green
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host ""
-    Start-Sleep -Seconds 1
-
-    $steamPath = Get-SteamPath
-    if (-not $steamPath) { Pause-Continue; return }
-
-    Write-Host "Steam path found: $steamPath" -ForegroundColor Green
-    Start-Sleep -Seconds 2
-    Clear-Host
-
-    # ── Extract plugin ───────────────────────────────────────────────────────
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host "Extract plugin" -ForegroundColor Green
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host ""
-
-    $pluginDir = "$steamPath\plugins\potatools-stplug"
-    if (-not (Test-Path $pluginDir)) { New-Item -ItemType Directory -Path $pluginDir -Force | Out-Null }
-
-    Write-Host "Extracting plugin files with 7-Zip..." -ForegroundColor White
-    Start-Sleep -Seconds 1
-    & $sevenZip x $pluginArchive "-o$pluginDir" -y
-    Clear-Host
-    Write-Host "Plugin extraction complete." -ForegroundColor Green
-    Start-Sleep -Seconds 2
-    Clear-Host
-
-    # ── Restart Steam ────────────────────────────────────────────────────────
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host "Restart Steam" -ForegroundColor Green
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host ""
-    Write-Host "Restarting Steam..." -ForegroundColor White
-    Write-Host ""
-    Start-Sleep -Seconds 2
-
-    Stop-Process -Name "steam" -Force -ErrorAction SilentlyContinue
-    Start-Process "$steamPath\steam.exe"
-
-    Write-Host "Enabling Plugin Automatically..." -ForegroundColor White
-    Write-Host ""
-    Start-Process "steam://millennium/settings/plugins"
-    Start-Process "steam://millennium/settings/plugins/enable/potatools-stplug"
-    Start-Sleep -Seconds 2
-    Clear-Host
-    Write-Host "Plugin Automatically Enabled (if it fails just manually enable it.)..." -ForegroundColor Green
-    Start-Sleep -Seconds 2
-
-    # ── Cleanup ──────────────────────────────────────────────────────────────
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host "Delete Leftover Files" -ForegroundColor Green
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host ""
-    Write-Host "Deleting leftover installation files..." -ForegroundColor White
-    Start-Sleep -Seconds 2
+    Log "LOG" "Extracting plugin..."
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($pluginArchive)
+        foreach ($entry in $zip.Entries) {
+            $dest = Join-Path $pluginDir $entry.FullName
+            if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) { continue }
+            $parentDir = Split-Path $dest -Parent
+            [System.IO.Directory]::CreateDirectory($parentDir) | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $true)
+        }
+        $zip.Dispose()
+    } catch {
+        if ($zip) { $zip.Dispose() }
+        Log "WARN" "Native extraction failed ($($_.Exception.Message)) — trying Expand-Archive..."
+        try {
+            Expand-Archive -Path $pluginArchive -DestinationPath $pluginDir -Force
+        } catch {
+            Log "ERR" "Extraction failed: $_"
+            Pause-Continue; return
+        }
+    }
     Remove-Item $pluginArchive -Force -ErrorAction SilentlyContinue
-    Write-Host "Done." -ForegroundColor Green
-    Start-Sleep -Seconds 2
-    Clear-Host
+    Log "OK" "Plugin extracted to $pluginDir"
 
-    Write-Host "==========================" -ForegroundColor Green
-    Write-Host "All tasks completed." -ForegroundColor Green
-    Write-Host "==========================" -ForegroundColor Green
+    # ── Step 4: Enable plugin in Millennium config ───────────────────────────
     Write-Host ""
-    Write-Host "Thank you for using Potatoes9411's Potatools Automatic Steam Plugin Installer V6!" -ForegroundColor White
+    Log "INFO" "Step 4: Enabling plugin in Millennium config"
+    Enable-PluginInConfig -SteamPath $steamPath -PluginName $PLUGIN_NAME
+
+    # ── Step 5: Steam cleanup (beta branch / x32 / cfg) ─────────────────────
     Write-Host ""
-    Write-Host "If you have any questions or need support please join the Discord: https://discord.gg/xybumeRUY4" -ForegroundColor White
+    Log "INFO" "Step 5: Steam cleanup"
+
+    $betaPath = Join-Path $steamPath "package\beta"
+    if (Test-Path $betaPath) {
+        Remove-Item $betaPath -Recurse -Force -ErrorAction SilentlyContinue
+        Log "OK" "Removed Steam beta branch lock."
+    }
+
+    $cfgPath = Join-Path $steamPath "steam.cfg"
+    if (Test-Path $cfgPath) {
+        Remove-Item $cfgPath -Force -ErrorAction SilentlyContinue
+        Log "OK" "Removed steam.cfg."
+    }
+
+    foreach ($regPath in @(
+        "HKCU:\Software\Valve\Steam",
+        "HKLM:\SOFTWARE\Valve\Steam",
+        "HKLM:\SOFTWARE\WOW6432Node\Valve\Steam"
+    )) {
+        Remove-ItemProperty -Path $regPath -Name "SteamCmdForceX86" -ErrorAction SilentlyContinue
+    }
+    Log "OK" "Cleared SteamCmdForceX86 registry keys."
+
+    # ── Step 6: Restart Steam ────────────────────────────────────────────────
     Write-Host ""
-    Write-Host "Returning to main menu in 5 seconds..." -ForegroundColor Gray
+    Log "INFO" "Step 6: Starting Steam"
+    $steamExe = Join-Path $steamPath "steam.exe"
+    Start-Process $steamExe -ArgumentList "-clearbeta"
+    Log "OK" "Steam launched with -clearbeta."
+
+    # ── Done ─────────────────────────────────────────────────────────────────
+    Write-Host ""
+    Log "OK" "All done! Potatools is installed and enabled."
+    Log "INFO" "If Steam takes longer to start than usual the first time, that's normal — don't touch anything."
+    Log "INFO" "Join the Discord if you need help: https://discord.gg/xybumeRUY4"
+    Write-Host ""
+    Log "AUX" "Returning to main menu in 5 seconds..."
     Start-Sleep -Seconds 5
 }
 
 # ── Uninstall ────────────────────────────────────────────────────────────────
-
 function Uninstall-Plugin {
     Clear-Host
-    Write-Host "------------------------------------------------" -ForegroundColor Red
-    Write-Host "Search For Steam Installation Path Via Registry" -ForegroundColor Red
-    Write-Host "------------------------------------------------" -ForegroundColor Red
-    Write-Host ""
-    Start-Sleep -Seconds 1
 
     $steamPath = Get-SteamPath
     if (-not $steamPath) { Pause-Continue; return }
+    Log "INFO" "Steam path: $steamPath"
 
-    Write-Host "Steam path found: $steamPath" -ForegroundColor Green
-    Start-Sleep -Seconds 2
+    $pluginDir = Join-Path $steamPath "plugins\$PLUGIN_NAME"
+    $webkitDir = Join-Path $steamPath "steamui\PotatoTools"
 
-    $pluginDir  = "$steamPath\plugins\potatools-stplug"
-    $webkitDir  = "$steamPath\steamui\PotatoTools"
+    if (-not (Test-Path $pluginDir) -and -not (Test-Path $webkitDir)) {
+        Log "WARN" "Potatools is not installed."
+        Pause-Continue; return
+    }
+
+    Log "WARN" "Stopping Steam..."
+    Get-Process steam -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Seconds 1
 
     if (Test-Path $pluginDir) {
-        Write-Host "Uninstalling Potatools Steam Tools Plugin..." -ForegroundColor Yellow
-        Start-Sleep -Seconds 2
         Remove-Item $pluginDir -Recurse -Force
-        if (Test-Path $webkitDir) { Remove-Item $webkitDir -Recurse -Force }
-        Start-Sleep -Seconds 2
-        Write-Host "Restarting Steam to apply changes..." -ForegroundColor White
-        Start-Sleep -Seconds 2
-        Stop-Process -Name "steam" -Force -ErrorAction SilentlyContinue
-        Start-Process "$steamPath\steam.exe"
-        Start-Sleep -Seconds 2
-        Write-Host "Steam restarted." -ForegroundColor Green
-        Write-Host "Plugin uninstalled successfully." -ForegroundColor Green
-    } elseif (Test-Path $webkitDir) {
-        Write-Host "Restarting Steam to apply changes..." -ForegroundColor White
-        Start-Sleep -Seconds 2
-        Stop-Process -Name "steam" -Force -ErrorAction SilentlyContinue
-        Start-Process "$steamPath\steam.exe"
-        Start-Sleep -Seconds 2
-        Write-Host "Steam restarted." -ForegroundColor Green
-    } else {
-        Write-Host "Potatools Steam Tools Plugin is not installed." -ForegroundColor Yellow
+        Log "OK" "Removed plugin folder."
     }
+    if (Test-Path $webkitDir) {
+        Remove-Item $webkitDir -Recurse -Force
+        Log "OK" "Removed webkit folder."
+    }
+
+    # Remove from Millennium config
+    $configPath = Join-Path $steamPath "ext\config.json"
+    if (Test-Path $configPath) {
+        try {
+            $cfg  = (Get-Content $configPath -Raw -Encoding UTF8) | ConvertFrom-Json
+            $list = @($cfg.plugins.enabledPlugins) | Where-Object { $_ -ne $PLUGIN_NAME }
+            $cfg.plugins.enabledPlugins = $list
+            $cfg | ConvertTo-Json -Depth 10 | Set-Content $configPath -Encoding UTF8
+            Log "OK" "Removed plugin from Millennium config."
+        } catch {
+            Log "WARN" "Could not update ext/config.json: $_"
+        }
+    }
+
+    $steamExe = Join-Path $steamPath "steam.exe"
+    Start-Process $steamExe -ArgumentList "-clearbeta"
+    Log "OK" "Steam restarted."
+    Log "OK" "Potatools uninstalled successfully."
 
     Start-Sleep -Seconds 3
     Clear-Host
 }
 
 # ── Main loop ────────────────────────────────────────────────────────────────
-
 while ($true) {
     Show-Menu
     $choice = Read-Host " "
