@@ -95,13 +95,37 @@ function Install-Plugin {
     Write-Host "Step 1: Install SteamTools" -ForegroundColor Green
     Write-Host "==========================" -ForegroundColor Green
     Write-Host ""
-    Write-Host "Running SteamTools installer via: irm steam.run | iex" -ForegroundColor Gray
-    Write-Host ""
-    Start-Sleep -Seconds 2
-    irm steam.run | iex
-    Clear-Host
-    Write-Host "SteamTools installation complete." -ForegroundColor Green
-    Start-Sleep -Seconds 2
+
+    # Check if SteamTools is already installed
+    $stInstalled = $false
+    if (Get-Service -Name "SteamToolsService" -ErrorAction SilentlyContinue) { $stInstalled = $true }
+    if (-not $stInstalled) {
+        $stPaths = @(
+            "$env:ProgramFiles\SteamTools",
+            "${env:ProgramFiles(x86)}\SteamTools",
+            "$env:LocalAppData\SteamTools"
+        )
+        foreach ($p in $stPaths) { if (Test-Path $p) { $stInstalled = $true; break } }
+    }
+    if (-not $stInstalled) {
+        $stReg = Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall","HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue |
+            Get-ItemProperty -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like "*SteamTools*" }
+        if ($stReg) { $stInstalled = $true }
+    }
+
+    if ($stInstalled) {
+        Write-Host "SteamTools is already installed — skipping." -ForegroundColor Yellow
+        Start-Sleep -Seconds 2
+    } else {
+        Write-Host "Running SteamTools installer via: irm steam.run | iex" -ForegroundColor Gray
+        Write-Host ""
+        Start-Sleep -Seconds 2
+        # Run in a child process so steam.run's exit call doesn't kill this script
+        Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"irm steam.run | iex`"" -Wait
+        Write-Host "SteamTools installation complete." -ForegroundColor Green
+        Start-Sleep -Seconds 2
+    }
     Clear-Host
 
     # ── Step 2: Millennium ───────────────────────────────────────────────────
